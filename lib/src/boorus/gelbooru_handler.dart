@@ -155,9 +155,58 @@ class GelbooruHandler extends BooruHandler {
   @override
   String makeURL(String tags) {
     // EXAMPLE: https://gelbooru.com/index.php?page=dapi&s=post&q=index&tags=rating:general%20order:score&limit=20&pid=0&json=1
-    final int cappedPage = max(0, pageNum);
+    int page = max(0, pageNum);
 
-    return "${booru.baseURL}/index.php?page=dapi&s=post&q=index&tags=${tags.replaceAll(" ", "+")}&limit=$limit&pid=$cappedPage&json=1${buildApiStr()}";
+    if (prevTags != tags) {
+      _continuation = null;
+    }
+    final continuation = _continuation;
+    if (continuation != null) {
+      page -= continuation.startPage;
+      tags = '$tags ${Uri.encodeComponent(continuation.idFilter)}'.trim();
+    }
+
+    return "${booru.baseURL}/index.php?page=dapi&s=post&q=index&tags=${tags.replaceAll(" ", "+")}&limit=$limit&pid=$page&json=1${buildApiStr()}";
+  }
+
+  // Gelbooru stops at ~1000 posts per search and responds with plain text instead of json,
+  // so we continue with a new search starting after the last loaded post
+  ({int startPage, String idFilter})? _continuation;
+
+  @override
+  Future<Response<dynamic>> fetchSearch(
+    Uri uri,
+    String input, {
+    bool withCaptchaCheck = true,
+    Map<String, dynamic>? queryParams,
+  }) async {
+    final response = await super.fetchSearch(uri, input, withCaptchaCheck: withCaptchaCheck, queryParams: queryParams);
+    if (response.data is! String || !(response.data as String).contains('Too deep')) {
+      return response;
+    }
+
+    // continuing by id works only when sorted by id (default is newest first)
+    final String? sort = RegExp(r'\bsort:(\S+)').firstMatch(Uri.decodeComponent(input).toLowerCase())?.group(1);
+    if (!const [null, 'id', 'id:desc', 'id:asc'].contains(sort)) {
+      throw Exception(
+        "Gelbooru's search limit of 1,000 posts reached. Can't load more with the current sorting, sort by newest (no sort: tag) or oldest (sort:id:asc) to continue past the limit.",
+      );
+    }
+
+    final String? lastId = fetched.lastOrNull?.serverId;
+    if (lastId == null) {
+      throw Exception(
+        "This page is past Gelbooru's search limit of 1,000 posts. Start from an earlier page and scroll down to continue past the limit.",
+      );
+    }
+
+    _continuation = (startPage: pageNum, idFilter: 'id:${sort == 'id:asc' ? '>' : '<'}$lastId');
+    return super.fetchSearch(
+      Uri.parse(makeURL(input)),
+      input,
+      withCaptchaCheck: withCaptchaCheck,
+      queryParams: queryParams,
+    );
   }
 
   // ----------------- Tag suggestions and tag handler stuff
@@ -259,6 +308,11 @@ class GelbooruHandler extends BooruHandler {
   // ----------------- Search count
 
   void parseSearchCount(dynamic response) {
+    // continued search counts only the remaining posts, keep the original total
+    if (_continuation != null) {
+      return;
+    }
+
     final parsedResponse = response['@attributes']['count'] ?? 0;
     totalCount.value = parsedResponse;
   }
